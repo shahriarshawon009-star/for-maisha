@@ -9,7 +9,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Dancing+Script:wght@700&family=Great+Vibes&family=Hind+Siliguri:wght@400;500;600&family=Playfair+Display:ital,wght@0,500;0,600;1,500&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
-<!-- song is a plain mp3 (below): it preloads while the intro is on screen -->
+<!-- song.mp3 is fetched + decoded via WebAudio while the intro is on screen -->
 <style>
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   html,body{height:100%}
@@ -131,25 +131,101 @@
     <button class="ctlBtn" id="replayBtn" type="button">↻ আবার দেখো</button>
   </div>
 
-  <audio id="song" src="https://shahriarshawon009-star.github.io/for-maisha/song.mp3" preload="auto" loop playsinline></audio>
+  <audio id="song" src="song.mp3" preload="auto" loop playsinline></audio>
 <script>
 /* ---------- song: Adriano Celentano, "Ja tebia liubliu"
-   ("Yes, yes, I love you"), as a plain mp3 instead of a YouTube
-   embed — Instagram's in-app browser keeps YouTube embeds muted,
-   but a same-page <audio> element plays with sound on the tap.
-   The mp3 is pre-trimmed to start at 109.2s of the recording, so
-   currentTime=0 at the tap: the English hook lands 26.8s into the
-   file, exactly as the fireflies start forming the birthday text.
-   preload="auto" buffers it behind the intro; play() is called
-   synchronously inside the tap gesture, so no second button and
-   no muted start. Later scene taps retry if playback ever stalls. ---------- */
+   ("Yes, yes, I love you"). Playback goes through WebAudio, not the
+   <audio> element: Chrome plays the mp3 fine either way, but
+   Instagram's in-app browser keeps <audio> silent, while an
+   AudioContext resumed inside the tap gesture plays with sound.
+   The mp3 is fetched and decoded behind the intro, so on the tap we
+   synchronously create/resume the context and start an
+   AudioBufferSourceNode (looped, through a GainNode for mute).
+   The file is pre-trimmed to start at 109.2s of the recording, so
+   buffer time 0 = the tap: the English hook lands 26.8s in, exactly
+   as the fireflies start forming the birthday text. The <audio>
+   element stays only as a fallback if WebAudio/fetch/decode fails.
+   Source: relative "song.mp3" first (GitHub Pages copy), absolute
+   URL as fallback (Muse artifact copy, where no local file exists). ---------- */
 (function(){
   "use strict";
+  var ABS="https://shahriarshawon009-star.github.io/for-maisha/song.mp3";
   var audio=document.getElementById('song');
   var wanted=false,muted=false,retryTimer=null,retries=0;
+  var ctx=null,gain=null,buffer=null,source=null;
+  var mode=null;            /* 'wa' | 'html' | null (not started yet) */
+  var waFailed=false,decodeDone=false,srcSwapped=false;
 
-  function playNow(){
+  function ensureCtx(){
+    if(ctx)return ctx;
+    var AC=window.AudioContext||window.webkitAudioContext;
+    if(!AC)throw new Error('no AudioContext');
+    ctx=new AC();
+    gain=ctx.createGain();
+    gain.gain.value=muted?0:1;
+    gain.connect(ctx.destination);
+    return ctx;
+  }
+
+  /* fetch + decode behind the intro, before any tap */
+  var decodePromise=(function(){
+    function grab(url){
+      return fetch(url).then(function(r){
+        if(!r.ok)throw new Error('HTTP '+r.status);
+        return r.arrayBuffer();
+      });
+    }
+    return grab('song.mp3').catch(function(){
+      srcSwapped=true;
+      if(audio)audio.src=ABS; /* keep the fallback element loadable too */
+      return grab(ABS);
+    }).then(function(bytes){
+      ensureCtx(); /* created suspended pre-gesture; decode still works */
+      return new Promise(function(resolve,reject){
+        var p;
+        try{p=ctx.decodeAudioData(bytes,resolve,reject);}
+        catch(e){reject(e);return;}
+        if(p&&p.then)p.then(resolve,reject);
+      });
+    }).then(function(buf){
+      buffer=buf;decodeDone=true;
+      if(wanted&&mode===null)playBuffer(0); /* tap came before decode */
+      return buf;
+    }).catch(function(){
+      waFailed=true;decodeDone=true;
+      if(wanted&&mode===null)playHtml(false);
+    });
+  })();
+
+  function playBuffer(offset){
+    mode='wa';
+    stopSource();
+    source=ctx.createBufferSource();
+    source.buffer=buffer;
+    source.loop=true;
+    source.connect(gain);
+    source.start(0,offset%buffer.duration);
+  }
+  function stopSource(){
+    if(!source)return;
+    try{source.onended=null;source.stop();}catch(e){}
+    try{source.disconnect();}catch(e){}
+    source=null;
+  }
+  function unlockSilent(){
+    /* a source started inside the gesture unlocks the context on
+       WebViews that ignore resume() alone; real buffer follows */
+    try{
+      var s=ctx.createBufferSource();
+      s.buffer=ctx.createBuffer(1,1,ctx.sampleRate);
+      s.connect(gain);s.start(0);
+    }catch(e){}
+  }
+
+  function playHtml(restart){
+    mode='html';
     if(!audio)return;
+    if(restart){try{audio.currentTime=0;}catch(e){}}
     audio.muted=muted;
     audio.volume=1;
     try{
@@ -161,27 +237,59 @@
     if(++retries>20)return; /* give up quietly after ~a minute */
     clearTimeout(retryTimer);
     retryTimer=setTimeout(function(){
-      if(wanted&&audio.paused)playNow();
+      if(wanted&&mode==='html'&&audio.paused)playHtml(false);
     },3000);
   }
+
   function start(restart){
     wanted=true;retries=0;
-    if(restart){
-      try{audio.currentTime=0;}catch(e){}
+    /* everything below runs synchronously inside the tap gesture */
+    if(mode==='html'&&!buffer){playHtml(restart);return;}
+    if(waFailed){playHtml(restart);return;}
+    try{
+      ensureCtx();
+      if(ctx.state==='suspended')ctx.resume();
+    }catch(e){waFailed=true;playHtml(restart);return;}
+    if(buffer){
+      playBuffer(0); /* initial tap and replay both restart from file 0 */
+    }else{
+      mode=null;               /* decode still running behind the intro */
+      unlockSilent();
+      /* if decode somehow never lands, fall back rather than stay silent */
+      clearTimeout(retryTimer);
+      retryTimer=setTimeout(function(){
+        if(wanted&&mode===null&&!buffer)playHtml(restart);
+      },8000);
     }
-    playNow(); /* synchronous, inside the tap gesture */
   }
   function nudge(){
     /* any later tap on the scene retries inside that gesture */
-    if(wanted&&audio.paused)playNow();
+    if(!wanted)return;
+    if(mode==='wa'){
+      if(ctx&&ctx.state==='suspended')ctx.resume();
+    }else if(mode==='html'){
+      if(audio.paused)playHtml(false);
+    }else if(buffer&&ctx){
+      if(ctx.state==='suspended')ctx.resume();
+      playBuffer(0);
+    }
   }
   function setMuted(m){
     muted=m;
-    audio.muted=m;
+    if(gain){
+      try{gain.gain.setTargetAtTime(m?0:1,ctx.currentTime,0.03);}
+      catch(e){gain.gain.value=m?0:1;}
+    }
+    if(audio)audio.muted=m;
     if(!m)nudge();
   }
-  audio.addEventListener('playing',function(){retries=0;clearTimeout(retryTimer);});
-  audio.addEventListener('error',function(){if(wanted)scheduleRetry();},true);
+  if(audio){
+    audio.addEventListener('playing',function(){retries=0;});
+    audio.addEventListener('error',function(){
+      if(!srcSwapped){srcSwapped=true;audio.src=ABS;}
+      else if(wanted&&mode==='html')scheduleRetry();
+    },true);
+  }
   window.__maishaSong={start:start,nudge:nudge,setMuted:setMuted};
 })();
 </script>
