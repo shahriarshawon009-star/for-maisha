@@ -552,13 +552,13 @@
     /* mode null + decode pending: the decode handler starts it,
        since pausedByLeave is now false and the page is visible */
   }
+  /* Only real leaving stops the song. No blur/focus handlers: on
+     phones (and Instagram's in-app browser) blur fires during normal
+     taps/chrome changes and was silencing the song mid-play. */
   document.addEventListener('visibilitychange',function(){
     if(document.hidden)onLeave();else onReturn();
   });
   window.addEventListener('pagehide',onLeave);
-  window.addEventListener('pageshow',onReturn);
-  window.addEventListener('blur',onLeave);
-  window.addEventListener('focus',onReturn);
 
   var stopTimer=null;
   function stop(){
