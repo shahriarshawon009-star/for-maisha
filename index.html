@@ -9,6 +9,8 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Dancing+Script:wght@700&family=Great+Vibes&family=Hind+Siliguri:wght@400;500;600&family=Playfair+Display:ital,wght@0,500;0,600;1,500&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<!-- song player preloads from the very start, long before the tap -->
+<script async src="https://www.youtube.com/iframe_api"></script>
 <style>
   *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
   html,body{height:100%}
@@ -99,10 +101,6 @@
   #ytWrap{position:absolute;left:0;bottom:0;width:160px;height:90px;opacity:.01;
     overflow:hidden;pointer-events:none;z-index:0}
   #ytWrap iframe{width:160px;height:90px;border:0;display:block}
-  #songRetry{position:absolute;z-index:7;left:50%;transform:translateX(-50%);
-    bottom:calc(148px + max(env(safe-area-inset-bottom,0px),var(--bottom-padding,0px)));
-    display:none;white-space:nowrap}
-  #songRetry.show{display:block;animation:fadeIn .6s ease}
   @media (prefers-reduced-motion:reduce){.intro .heart,.openBtn,.wish.glow p{animation:none}}
 </style>
 </head>
@@ -136,8 +134,160 @@
     <button class="ctlBtn" id="replayBtn" type="button">↻ আবার দেখো</button>
   </div>
 
-  <div id="ytWrap" aria-hidden="true"><div id="ytPlayer"></div></div>
-  <button class="ctlBtn" id="songRetry" type="button">♪ গানটা চালু করো</button>
+  <div id="ytWrap" aria-hidden="true"><iframe id="ytPlayer" title="Ja tebia liubliu — Adriano Celentano" tabindex="-1" allow="autoplay; encrypted-media; picture-in-picture" src="https://www.youtube.com/embed/tcu0K2mKuVQ?enablejsapi=1&amp;autoplay=0&amp;controls=0&amp;disablekb=1&amp;fs=0&amp;loop=1&amp;playlist=tcu0K2mKuVQ&amp;start=109&amp;modestbranding=1&amp;playsinline=1&amp;rel=0"></iframe></div>
+<script>
+/* ---------- song: Adriano Celentano, "Ja tebia liubliu"
+   ("Yes, yes, I love you") — official Topic upload via the YouTube
+   IFrame embed. This is the only audio on the page, and it must start
+   by itself on the tap-to-open: there is no second button.
+   Sync calculation: the English hook "Yes, yes, I love you" lands at
+   ~2:16 (136s) in the full recording. In the animation timeline the
+   fireflies start converging into the "Happy Birthday Maisha" text
+   at t=26.8s. So on tap we play from 136 - 26.8 = 109.2s: 26.8s
+   later, exactly as the text starts forming, the hook hits.
+   To make that tap reliable on a phone, everything is preloaded
+   while the intro is on screen: the IFrame API loads in <head>, the
+   iframe above (with allow="autoplay", so the tap's permission is
+   delegated into it) starts loading immediately, the player is
+   created and cued at 109.2s, then silently pre-buffers muted so
+   the tap only has to unmute and play. If the player somehow is
+   not ready at the tap, the play is queued for onReady, and any
+   late start seeks to 109.2s + elapsed time so the hook still
+   lands on the text. A silent retry loop (never a button) keeps
+   trying until the song is actually playing. ---------- */
+(function(){
+  "use strict";
+  var YT_ID='tcu0K2mKuVQ';
+  var HOOK_AT=136,TEXT_FORM_START=26.8;
+  var YT_START=HOOK_AT-TEXT_FORM_START; /* 109.2s */
+  var player=null,ready=false,wanted=false,playing=false,muted=false;
+  var startStamp=0,preRoll=false,preRollTimer=null,retryTimer=null;
+
+  function target(){
+    if(!startStamp)return YT_START;
+    var e=(performance.now()-startStamp)/1000;
+    return YT_START+Math.min(Math.max(e,0),180);
+  }
+  function state(){
+    try{return (player&&ready)?player.getPlayerState():-2;}catch(e){return -2;}
+  }
+  function playNow(){
+    if(!player||!ready)return false;
+    try{
+      player.setVolume(100);
+      if(muted)player.mute();else player.unMute();
+      player.seekTo(target(),true);
+      player.playVideo();
+      return true;
+    }catch(e){return false;}
+  }
+  function scheduleRetry(){
+    clearTimeout(retryTimer);
+    retryTimer=setTimeout(function(){
+      if(!wanted||playing)return;
+      var st=state();
+      if(st===1){playing=true;return;}
+      if(st!==3)playNow(); /* 3 = buffering: leave it alone */
+      scheduleRetry();
+    },3500);
+  }
+  function start(restart){
+    wanted=true;
+    preRoll=false;
+    clearTimeout(preRollTimer);
+    if(restart||!startStamp)startStamp=performance.now();
+    playNow(); /* synchronous, inside the tap gesture */
+    scheduleRetry();
+  }
+  function nudge(){
+    /* any later tap on the scene retries inside that gesture */
+    if(wanted&&!playing&&state()!==3)playNow();
+  }
+  function setMuted(m){
+    muted=m;
+    if(player&&ready){
+      try{
+        if(m)player.mute();
+        else{player.unMute();player.setVolume(100);}
+      }catch(e){}
+    }
+    if(!m)nudge();
+  }
+  function stopPreRoll(){
+    if(!preRoll)return;
+    preRoll=false;
+    clearTimeout(preRollTimer);
+    if(wanted)return; /* the real, audible playback took over */
+    try{player.pauseVideo();player.seekTo(YT_START,true);}catch(e){}
+  }
+  function beginPreRoll(){
+    if(wanted||playing||!ready)return;
+    try{
+      preRoll=true;
+      player.mute();
+      player.setVolume(100);
+      player.seekTo(YT_START,true);
+      player.playVideo(); /* muted autoplay: buffers the start point */
+      preRollTimer=setTimeout(stopPreRoll,6000);
+    }catch(e){preRoll=false;}
+  }
+  function create(){
+    if(player||!(window.YT&&window.YT.Player))return;
+    try{
+      player=new YT.Player('ytPlayer',{
+        events:{
+          onReady:function(ev){
+            ready=true;
+            try{ev.target.cueVideoById({videoId:YT_ID,startSeconds:YT_START});}catch(e){}
+            if(wanted){playNow();scheduleRetry();}
+            else setTimeout(beginPreRoll,350);
+          },
+          onStateChange:function(ev){
+            if(ev.data===YT.PlayerState.PLAYING){
+              if(preRoll&&!wanted){
+                setTimeout(stopPreRoll,1200); /* buffered: park at 109.2s */
+              }else{
+                playing=true;
+                clearTimeout(retryTimer);
+                try{
+                  player.setVolume(100);
+                  if(!muted)player.unMute();
+                }catch(e){}
+              }
+            }else if(ev.data===YT.PlayerState.ENDED){
+              playing=false;
+              if(wanted){
+                startStamp=performance.now();
+                playNow();
+                scheduleRetry();
+              }
+            }else if(ev.data===YT.PlayerState.PAUSED){
+              if(!preRoll)playing=false;
+            }
+          },
+          onError:function(){if(wanted)scheduleRetry();}
+        }
+      });
+    }catch(e){}
+  }
+  window.onYouTubeIframeAPIReady=create;
+  if(window.YT&&window.YT.Player)create();
+  else{
+    var polls=0,reloaded=false;
+    var poll=setInterval(function(){
+      if(window.YT&&window.YT.Player){clearInterval(poll);create();}
+      else if(++polls>40){
+        if(reloaded){clearInterval(poll);return;}
+        reloaded=true;polls=0;
+        var s=document.createElement('script');
+        s.src='https://www.youtube.com/iframe_api';
+        document.head.appendChild(s);
+      }
+    },500);
+  }
+  window.__maishaSong={start:start,nudge:nudge,setMuted:setMuted};
+})();
+</script>
 
   <section class="intro" id="intro">
     <div class="heart" aria-hidden="true">♡</div>
@@ -1522,14 +1672,14 @@
 
   openBtn.addEventListener('click',function(ev){
     ev.stopPropagation();
+    if(window.__maishaSong)window.__maishaSong.start(true);
     intro.classList.add('gone');
     started=true;
-    startAudio(true);
     play(0);
   });
   replayBtn.addEventListener('click',function(ev){
     ev.stopPropagation();
-    startAudio(true);
+    if(window.__maishaSong)window.__maishaSong.start(true);
     play(0);
   });
 
@@ -1537,6 +1687,7 @@
       tapPlane=new THREE.Plane(new THREE.Vector3(0,0,1),26),
       tapHit=new THREE.Vector3();
   stage.addEventListener('pointerdown',function(ev){
+    if(window.__maishaSong)window.__maishaSong.nudge();
     if(!started)return;
     var r=stage.getBoundingClientRect();
     ndc.set(((ev.clientX-r.left)/r.width)*2-1,
@@ -1563,133 +1714,14 @@
     play(parseFloat(qs.get('t'))||0);
   }
 
-  /* ---------- song: Adriano Celentano, "Ja tebia liubliu"
-     ("Yes, yes, I love you") — official Topic upload via the YouTube
-     IFrame embed. This is the only audio on the page.
-     Sync calculation: the English hook "Yes, yes, I love you" lands at
-     ~2:16 (136s) in the full recording. In the animation timeline the
-     fireflies start converging into the "Happy Birthday Maisha" text
-     at t=26.8s (the aDelay base in the firefly setup above). So on tap
-     we seek to 136 - 26.8 = 109.2s: 26.8s later, exactly as the text
-     starts forming, the song reaches 136s and the hook hits.
-     Replay seeks to the same 109.2s, and looping returns there too,
-     so the sync holds every time. ---------- */
-  var YT_ID='tcu0K2mKuVQ';
-  var HOOK_AT=136,TEXT_FORM_START=26.8;
-  var YT_START=HOOK_AT-TEXT_FORM_START; /* 109.2s */
-  var muted=false,ytPlayer=null,ytReady=false,ytFailed=false,
-      ytWanted=false,ytPlaying=false,ytWatchdog=null;
-  var songRetry=document.getElementById('songRetry');
-  function showRetry(show){
-    if(show)songRetry.classList.add('show');
-    else songRetry.classList.remove('show');
-  }
-  function armWatchdog(extended){
-    clearTimeout(ytWatchdog);
-    ytWatchdog=setTimeout(function(){
-      if(ytPlaying||!ytWanted)return;
-      var st=-1;
-      try{st=(ytPlayer&&ytReady)?ytPlayer.getPlayerState():-1;}catch(e){}
-      if(st===3&&!extended){armWatchdog(true);return;} /* still buffering */
-      if(st!==1)showRetry(true);
-    },extended?9000:8000);
-  }
-  function ytFail(){
-    ytFailed=true;
-    ytPlaying=false;
-    if(ytWanted)showRetry(true);
-  }
-  function ytPlay(restart){
-    showRetry(false);
-    try{
-      ytPlayer.setVolume(100);
-      if(muted)ytPlayer.mute();else ytPlayer.unMute();
-      if(restart)ytPlayer.seekTo(YT_START,true);
-      ytPlayer.playVideo();
-    }catch(e){ytFail();return;}
-    armWatchdog(false);
-  }
-  function startAudio(restart){
-    ytWanted=true;
-    if(ytReady&&ytPlayer){ytPlay(restart);return;}
-    if(ytFailed){showRetry(true);return;}
-    armWatchdog(false); /* player still loading; onReady will start it */
-  }
-  songRetry.addEventListener('click',function(ev){
-    ev.stopPropagation();
-    ytWanted=true;
-    if(ytReady&&ytPlayer){ytFailed=false;ytPlay(true);}
-    else{
-      /* API never arrived: load it again, then onReady starts the song */
-      ytFailed=false;
-      showRetry(false);
-      var s=document.createElement('script');
-      s.src='https://www.youtube.com/iframe_api';
-      s.onerror=function(){ytFail();};
-      document.body.appendChild(s);
-      armWatchdog(true);
-    }
-  });
-  function createYT(){
-    if(ytPlayer||!(window.YT&&window.YT.Player))return;
-    try{
-      ytPlayer=new YT.Player('ytPlayer',{
-        width:'160',height:'90',videoId:YT_ID,
-        playerVars:{autoplay:0,controls:0,disablekb:1,fs:0,loop:1,
-          playlist:YT_ID,start:YT_START,modestbranding:1,playsinline:1,rel:0},
-        events:{
-          onReady:function(ev){
-            ytReady=true;
-            ytFailed=false;
-            try{
-              var f=ev.target.getIframe();
-              f.setAttribute('aria-hidden','true');
-              f.setAttribute('tabindex','-1');
-              f.title='Ja tebia liubliu — Adriano Celentano';
-              ev.target.cueVideoById({videoId:YT_ID,startSeconds:YT_START});
-            }catch(e){}
-            if(ytWanted)ytPlay(true);
-          },
-          onStateChange:function(ev){
-            if(ev.data===YT.PlayerState.PLAYING){
-              ytPlaying=true;
-              clearTimeout(ytWatchdog);
-              showRetry(false);
-              try{
-                ytPlayer.setVolume(100);
-                if(!muted)ytPlayer.unMute();
-              }catch(e){}
-            }else if(ev.data===YT.PlayerState.ENDED){
-              ytPlaying=false;
-              try{ytPlayer.seekTo(YT_START,true);ytPlayer.playVideo();}catch(e){}
-            }else if(ev.data===YT.PlayerState.PAUSED){
-              ytPlaying=false;
-            }
-          },
-          onError:function(){ytFail();}
-        }
-      });
-    }catch(e){ytFail();}
-  }
-  window.onYouTubeIframeAPIReady=function(){createYT();};
-  if(window.YT&&window.YT.Player)createYT();
-  else{
-    var ytPolls=0;
-    var ytPoll=setInterval(function(){
-      if(window.YT&&window.YT.Player){clearInterval(ytPoll);createYT();}
-      else if(++ytPolls>40){clearInterval(ytPoll);if(!ytPlayer)ytFail();}
-    },500);
-  }
+  /* song player lives in the preload script by the iframe above;
+     this only wires the mute toggle to it */
+  var muted=false;
   muteBtn.addEventListener('click',function(ev){
     ev.stopPropagation();
     muted=!muted;
     muteBtn.textContent=muted?'🔇 শব্দ':'🔊 শব্দ';
-    if(ytPlayer&&ytReady){
-      try{
-        if(muted)ytPlayer.mute();
-        else{ytPlayer.unMute();ytPlayer.setVolume(100);}
-      }catch(e){}
-    }
+    if(window.__maishaSong)window.__maishaSong.setMuted(muted);
   });
   }
   if(document.readyState==='loading'){
@@ -1699,6 +1731,5 @@
   }
 })();
 </script>
-<script src="https://www.youtube.com/iframe_api"></script>
 </body>
 </html>
