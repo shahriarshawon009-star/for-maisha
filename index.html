@@ -330,8 +330,9 @@
   var ABS="https://shahriarshawon009-star.github.io/for-maisha/song.mp3";
   var audio=document.getElementById('song');
   var VOL=0.55; /* soft, romantic, comfortable for ears */
+  if(audio)audio.volume=VOL;
   var wanted=false,muted=false,retryTimer=null,retries=0;
-  var pendingFade=2,htmlFadeTimer=null;
+  var htmlFadeTimer=null;
   var ctx=null,gain=null,buffer=null,source=null;
   var mode=null;            /* 'wa' | 'html' | null (not started yet) */
   var waFailed=false,decodeDone=false,srcSwapped=false;
@@ -356,7 +357,7 @@
     if(!AC)throw new Error('no AudioContext');
     ctx=new AC();
     gain=ctx.createGain();
-    gain.gain.value=0; /* every start fades in from silence */
+    gain.gain.value=VOL; /* audible from the start, never 0 */
     gain.connect(ctx.destination);
     return ctx;
   }
@@ -384,44 +385,37 @@
     }).then(function(buf){
       buffer=buf;decodeDone=true;
       /* tap came before decode; never start while the page is left */
-      if(wanted&&!pausedByLeave&&!document.hidden&&mode===null)playBuffer(0,pendingFade);
+      if(wanted&&!pausedByLeave&&!document.hidden&&mode===null)playBuffer(0);
       else if(wanted&&!pausedByLeave&&!document.hidden&&mode==='html')
-        playBuffer(wallOffset(buffer.duration),0.8); /* WebAudio beats the silent fallback */
+        playBuffer(wallOffset(buffer.duration)); /* WebAudio beats the silent fallback */
       return buf;
     }).catch(function(){
       waFailed=true;decodeDone=true;
-      if(wanted&&mode===null&&!pausedByLeave&&!document.hidden)playHtml(false,pendingFade);
+      if(wanted&&mode===null&&!pausedByLeave&&!document.hidden)playHtml(false);
     });
   })();
 
-  function rampGain(target,sec){
+  /* Volume is set instantly, never faded: a scheduled ramp can be
+     cancelled by a later cancelScheduledValues (or frozen while the
+     context is suspended) and leave the gain stuck at 0 -- a silent
+     song. Every start / nudge / replay re-asserts VOL this way. */
+  function setGain(target){
     if(!ctx||!gain)return;
     try{
-      var now=ctx.currentTime;
-      gain.gain.cancelScheduledValues(now);
-      gain.gain.setValueAtTime(gain.gain.value,now);
-      gain.gain.linearRampToValueAtTime(target,now+Math.max(0.05,sec));
+      gain.gain.cancelScheduledValues(ctx.currentTime);
+      gain.gain.setValueAtTime(target,ctx.currentTime);
     }catch(e){gain.gain.value=target;}
   }
-  function rampHtmlVolume(target,sec){
+  function rampGain(target){setGain(target);} /* instant, see above */
+  function rampHtmlVolume(target){
     if(!audio)return;
-    clearInterval(htmlFadeTimer);
-    var from=audio.volume,t0=performance.now();
-    htmlFadeTimer=setInterval(function(){
-      var p=Math.min(1,(performance.now()-t0)/(sec*1000));
-      audio.volume=from+(target-from)*p;
-      if(p>=1){clearInterval(htmlFadeTimer);htmlFadeTimer=null;}
-    },40);
+    clearInterval(htmlFadeTimer);htmlFadeTimer=null;
+    audio.volume=target;
   }
-  function playBuffer(offset,fadeSec){
+  function playBuffer(offset){
     mode='wa';
-    if(fadeSec){ /* fade from silence, never a sudden blast */
-      try{
-        gain.gain.cancelScheduledValues(ctx.currentTime);
-        gain.gain.setValueAtTime(0,ctx.currentTime);
-      }catch(e){gain.gain.value=0;}
-      rampGain(muted?0:VOL,fadeSec);
-    }else rampGain(muted?0:VOL,0.4);
+    if(ctx&&ctx.state!=='running'){try{ctx.resume();}catch(e){}}
+    setGain(muted?0:VOL); /* audible from the first sample */
     if(audio&&!audio.paused){try{audio.pause();}catch(e){}}
     stopSource();
     source=ctx.createBufferSource();
@@ -429,6 +423,7 @@
     source.loop=true;
     source.connect(gain);
     source.start(0,offset%buffer.duration);
+    setGain(muted?0:VOL); /* re-assert after start, belt and braces */
   }
   function stopSource(){
     if(!source)return;
@@ -446,14 +441,14 @@
     }catch(e){}
   }
 
-  function playHtml(restart,fadeSec){
+  function playHtml(restart){
     mode='html';
     stopSource(); /* never let the WebAudio copy play over the fallback */
     if(!audio)return;
     if(restart){try{audio.currentTime=0;}catch(e){}}
     audio.muted=muted;
-    if(fadeSec){audio.volume=0;rampHtmlVolume(VOL,fadeSec);}
-    else if(!htmlFadeTimer)audio.volume=VOL;
+    clearInterval(htmlFadeTimer);htmlFadeTimer=null;
+    audio.volume=VOL; /* instant, never faded up from 0 */
     try{
       var p=audio.play();
       if(p&&p.catch)p.catch(function(){scheduleRetry();});
@@ -470,25 +465,26 @@
   }
 
   function start(restart){
-    wanted=true;retries=0;pausedByLeave=false;pendingFade=2;
+    wanted=true;retries=0;pausedByLeave=false;
     clearTimeout(stopTimer);clearInterval(htmlFadeTimer);htmlFadeTimer=null;
     songStartedAt=performance.now();
     /* everything below runs synchronously inside the tap gesture */
-    if(mode==='html'&&!buffer){playHtml(restart,2);return;}
-    if(waFailed){playHtml(restart,2);return;}
+    if(mode==='html'&&!buffer){playHtml(restart);return;}
+    if(waFailed){playHtml(restart);return;}
     try{
       ensureCtx();
       if(ctx.state!=='running')ctx.resume();
-    }catch(e){waFailed=true;playHtml(restart,2);return;}
+      setGain(muted?0:VOL); /* inside the tap gesture: audible now */
+    }catch(e){waFailed=true;playHtml(restart);return;}
     if(buffer){
-      playBuffer(0,2); /* tap/replay: restart at file 0, 2s gentle fade-in */
+      playBuffer(0); /* tap/replay: restart at file 0, gain at VOL */
     }else{
       mode=null;               /* decode still running behind the intro */
       unlockSilent();
       /* if decode somehow never lands, fall back rather than stay silent */
       clearTimeout(retryTimer);
       retryTimer=setTimeout(function(){
-        if(wanted&&mode===null&&!buffer)playHtml(restart,pendingFade);
+        if(wanted&&mode===null&&!buffer)playHtml(restart);
       },8000);
     }
   }
@@ -498,19 +494,22 @@
     if(pausedByLeave){onReturn();return;}
     if(mode==='wa'){
       if(ctx&&ctx.state!=='running')ctx.resume(); /* incl. iOS 'interrupted' */
+      setGain(muted?0:VOL); /* any tap un-sticks a silent gain */
+      if(!source&&buffer)playBuffer(wallOffset(buffer.duration));
     }else if(mode==='html'){
+      if(audio){audio.volume=VOL;audio.muted=muted;}
       if(audio.paused)playHtml(false);
     }else if(buffer&&ctx){
       if(ctx.state!=='running')ctx.resume();
-      playBuffer(wallOffset(buffer.duration),0.6);
+      playBuffer(wallOffset(buffer.duration));
     }
   }
   function setMuted(m){
     muted=m;
-    rampGain(m?0:VOL,0.3);
+    setGain(m?0:VOL);
     if(audio){
-      if(m){clearInterval(htmlFadeTimer);htmlFadeTimer=null;audio.muted=true;}
-      else{audio.muted=false;audio.volume=0;rampHtmlVolume(VOL,0.4);}
+      clearInterval(htmlFadeTimer);htmlFadeTimer=null;
+      audio.muted=m;audio.volume=VOL;
     }
     if(!m)nudge();
   }
@@ -543,12 +542,12 @@
     if(mode==='html'&&audio){
       var d=audio.duration;
       if(d&&isFinite(d)){try{audio.currentTime=wallOffset(d);}catch(e){}}
-      playHtml(false,0.6);
+      playHtml(false);
     }else if(buffer&&ctx){
       if(ctx.state!=='running')ctx.resume();
-      playBuffer(wallOffset(buffer.duration),0.6);
+      playBuffer(wallOffset(buffer.duration));
     }else if(waFailed){
-      playHtml(false,0.6);
+      playHtml(false);
     }
     /* mode null + decode pending: the decode handler starts it,
        since pausedByLeave is now false and the page is visible */
@@ -568,16 +567,12 @@
     wanted=false;pausedByLeave=false;retries=0;
     clearTimeout(retryTimer);
     if(mode==='html'&&audio){
-      rampHtmlVolume(0,0.35);
+      rampHtmlVolume(0);
       clearTimeout(stopTimer);
       stopTimer=setTimeout(function(){try{audio.pause();}catch(e){}},400);
     }
     if(ctx&&gain&&source){
-      try{
-        gain.gain.cancelScheduledValues(ctx.currentTime);
-        gain.gain.setValueAtTime(gain.gain.value,ctx.currentTime);
-        gain.gain.linearRampToValueAtTime(0,ctx.currentTime+0.35);
-      }catch(e){}
+      setGain(0); /* replay's start() re-asserts VOL, so no stuck 0 */
       clearTimeout(stopTimer);
       stopTimer=setTimeout(function(){
         stopSource();
