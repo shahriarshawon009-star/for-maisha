@@ -399,9 +399,12 @@
    <audio> element: Chrome plays the mp3 fine either way, but
    Instagram's in-app browser keeps <audio> silent, while an
    AudioContext resumed inside the tap gesture plays with sound.
-   The mp3 is fetched and decoded behind the intro, so on the tap we
+   The mp3 is fetched and decoded behind the intro (OfflineAudioContext,
+   so no suspended context is created pre-gesture), so on the tap we
    synchronously create/resume the context and start an
    AudioBufferSourceNode (looped, through a GainNode for mute).
+   Unlock is retried on click/touchend too: pointerdown alone does
+   not count as activation in some in-app browsers.
    The file is pre-trimmed to start at 109.2s of the recording, so
    buffer time 0 = the tap: the English hook lands 26.8s in, exactly
    as the fireflies start forming the birthday text. The <audio>
@@ -421,6 +424,8 @@
   var waFailed=false,decodeDone=false,srcSwapped=false;
   var pausedByLeave=false;  /* stopped because the page was left/hidden */
   var songStartedAt=0;      /* performance.now() of buffer time 0 (the tap) */
+  var pendingSync=false,pendingAt=0; /* source started while ctx suspended */
+  var watchdog=null,watchdogTries=0;
 
   /* where the song should be by wall clock, so a resume after leaving
      lands back in sync with the animation timeline */
@@ -438,39 +443,86 @@
     if(ctx)return ctx;
     var AC=window.AudioContext||window.webkitAudioContext;
     if(!AC)throw new Error('no AudioContext');
+    /* Created inside the tap whenever possible (decode below uses an
+       OfflineAudioContext, so this is not made pre-gesture): a context
+       created before any gesture can stay suspended in in-app
+       WebViews even after resume() on pointerdown, which left the
+       song silent until a mute/unmute tap unlocked it. */
     ctx=new AC();
     gain=ctx.createGain();
     gain.gain.value=VOL; /* audible from the start, never 0 */
     gain.connect(ctx.destination);
+    var onState=function(){
+      if(!ctx||ctx.state!=='running'||!pendingSync)return;
+      var late=performance.now()-pendingAt;
+      pendingSync=false;
+      /* The source clock was frozen while suspended; if unlocking
+         took a while, restart at the timeline offset so the hook
+         still lands with the firefly text instead of trailing it. */
+      if(wanted&&!pausedByLeave&&!document.hidden&&buffer&&source&&late>400)
+        playBuffer(wallOffset(buffer.duration));
+    };
+    if(ctx.addEventListener)ctx.addEventListener('statechange',onState);
+    else ctx.onstatechange=onState;
     return ctx;
   }
 
-  /* fetch + decode behind the intro, before any tap */
+  /* If the context is still suspended after the tap (pointerdown is
+     not always counted as activation), keep asking it to resume for
+     a while; the click/touchend unlock below usually lands first. */
+  function armWatchdog(){
+    if(watchdog)return;
+    watchdogTries=0;
+    watchdog=setInterval(function(){
+      if(!wanted||pausedByLeave||document.hidden)return;
+      if(ctx&&ctx.state!=='running'&&(mode==='wa'||mode===null)){
+        try{ctx.resume();}catch(e){}
+      }else if(mode==='wa'&&!source&&buffer){
+        playBuffer(wallOffset(buffer.duration));
+      }
+      if(mode==='wa'&&ctx&&ctx.state==='running'&&source){
+        clearInterval(watchdog);watchdog=null;return;
+      }
+      if(++watchdogTries>40){clearInterval(watchdog);watchdog=null;}
+    },700);
+  }
+  function disarmWatchdog(){
+    if(watchdog){clearInterval(watchdog);watchdog=null;}
+  }
+
+  /* fetch + decode behind the intro, before any tap. Decoding uses an
+     OfflineAudioContext so the real context is only created inside
+     the tap gesture (see ensureCtx). Any failure of the relative
+     file -- missing, or an HTML fallback page that will not decode --
+     retries with the absolute URL before giving up on WebAudio. */
   var decodePromise=(function(){
-    function grab(url){
-      return fetch(url).then(function(r){
-        if(!r.ok)throw new Error('HTTP '+r.status);
-        return r.arrayBuffer();
-      });
-    }
-    return grab('song.mp3').catch(function(){
-      srcSwapped=true;
-      if(audio)audio.src=ABS; /* keep the fallback element loadable too */
-      return grab(ABS);
-    }).then(function(bytes){
-      ensureCtx(); /* created suspended pre-gesture; decode still works */
+    function decode(bytes){
+      var OC=window.OfflineAudioContext||window.webkitOfflineAudioContext;
+      var dctx=OC?new OC(1,1,44100):ensureCtx();
       return new Promise(function(resolve,reject){
         var p;
-        try{p=ctx.decodeAudioData(bytes,resolve,reject);}
+        try{p=dctx.decodeAudioData(bytes,resolve,reject);}
         catch(e){reject(e);return;}
         if(p&&p.then)p.then(resolve,reject);
       });
+    }
+    function attempt(url){
+      return fetch(url).then(function(r){
+        if(!r.ok)throw new Error('HTTP '+r.status);
+        return r.arrayBuffer();
+      }).then(decode);
+    }
+    return attempt('song.mp3').catch(function(){
+      srcSwapped=true;
+      if(audio)audio.src=ABS; /* keep the fallback element loadable too */
+      return attempt(ABS);
     }).then(function(buf){
       buffer=buf;decodeDone=true;
-      /* tap came before decode; never start while the page is left */
-      if(wanted&&!pausedByLeave&&!document.hidden&&mode===null)playBuffer(0);
-      else if(wanted&&!pausedByLeave&&!document.hidden&&mode==='html')
-        playBuffer(wallOffset(buffer.duration)); /* WebAudio beats the silent fallback */
+      /* tap came before decode; never start while the page is left.
+         Start at the timeline offset, not 0, so a slow decode does
+         not push the hook late. */
+      if(wanted&&!pausedByLeave&&!document.hidden&&(mode===null||mode==='html'))
+        playBuffer(wallOffset(buffer.duration));
       return buf;
     }).catch(function(){
       waFailed=true;decodeDone=true;
@@ -496,8 +548,14 @@
     audio.volume=target;
   }
   function playBuffer(offset){
+    try{ensureCtx();}catch(e){waFailed=true;playHtml(false);return;}
     mode='wa';
-    if(ctx&&ctx.state!=='running'){try{ctx.resume();}catch(e){}}
+    if(ctx.state!=='running'){
+      pendingSync=true;pendingAt=performance.now();
+      try{ctx.resume();}catch(e){}
+    }else{
+      pendingSync=false;
+    }
     setGain(muted?0:VOL); /* audible from the first sample */
     if(audio&&!audio.paused){try{audio.pause();}catch(e){}}
     stopSource();
@@ -507,6 +565,7 @@
     source.connect(gain);
     source.start(0,offset%buffer.duration);
     setGain(muted?0:VOL); /* re-assert after start, belt and braces */
+    armWatchdog();
   }
   function stopSource(){
     if(!source)return;
@@ -550,6 +609,7 @@
   function start(restart){
     wanted=true;retries=0;pausedByLeave=false;
     clearTimeout(stopTimer);clearInterval(htmlFadeTimer);htmlFadeTimer=null;
+    disarmWatchdog();
     songStartedAt=performance.now();
     /* everything below runs synchronously inside the tap gesture */
     if(mode==='html'&&!buffer){playHtml(restart);return;}
@@ -564,6 +624,7 @@
     }else{
       mode=null;               /* decode still running behind the intro */
       unlockSilent();
+      armWatchdog();           /* keep the context unlocking meanwhile */
       /* if decode somehow never lands, fall back rather than stay silent */
       clearTimeout(retryTimer);
       retryTimer=setTimeout(function(){
@@ -582,11 +643,25 @@
     }else if(mode==='html'){
       if(audio){audio.volume=VOL;audio.muted=muted;}
       if(audio.paused)playHtml(false);
-    }else if(buffer&&ctx){
-      if(ctx.state!=='running')ctx.resume();
+    }else if(buffer){
       playBuffer(wallOffset(buffer.duration));
+    }else if(ctx&&ctx.state!=='running'){
+      /* decode still pending: use this gesture to unlock the context
+         so the buffer can start the moment it lands */
+      try{ctx.resume();}catch(e){}
+      setGain(muted?0:VOL);
+      armWatchdog();
     }
   }
+  /* pointerdown alone does not unlock audio in every in-app browser
+     (the song then stayed silent until a mute/unmute tap); click and
+     touchend are the activation events those browsers honour, so
+     retry inside them too. Capture phase: the open/mute/replay
+     handlers stopPropagation, and this must still run for their tap.
+     nudge() is a no-op before the song is wanted and after it stops,
+     and it respects the mute state. */
+  document.addEventListener('click',function(){nudge();},true);
+  document.addEventListener('touchend',function(){nudge();},true);
   function setMuted(m){
     muted=m;
     setGain(m?0:VOL);
@@ -611,6 +686,7 @@
     if(!wanted||pausedByLeave)return;
     pausedByLeave=true;
     clearTimeout(retryTimer);
+    disarmWatchdog();pendingSync=false;
     if(mode==='wa'){
       stopSource();
       if(ctx&&ctx.state==='running'){try{ctx.suspend();}catch(e){}}
@@ -626,8 +702,7 @@
       var d=audio.duration;
       if(d&&isFinite(d)){try{audio.currentTime=wallOffset(d);}catch(e){}}
       playHtml(false);
-    }else if(buffer&&ctx){
-      if(ctx.state!=='running')ctx.resume();
+    }else if(buffer){
       playBuffer(wallOffset(buffer.duration));
     }else if(waFailed){
       playHtml(false);
@@ -649,6 +724,7 @@
        retry/return/nudge path silent; only start() (replay) revives it. */
     wanted=false;pausedByLeave=false;retries=0;
     clearTimeout(retryTimer);
+    disarmWatchdog();pendingSync=false;
     if(mode==='html'&&audio){
       rampHtmlVolume(0);
       clearTimeout(stopTimer);
@@ -2695,7 +2771,12 @@
   var begun=false;
   function begin(ev){
     ev.stopPropagation();
-    if(begun)return; /* pointerdown + click must not restart song/scene */
+    if(begun){
+      /* the click after pointerdown: do not restart, but use this
+         activation event to unlock audio if pointerdown could not */
+      if(window.__maishaSong)window.__maishaSong.nudge();
+      return;
+    }
     begun=true;
     if(window.__maishaSong)window.__maishaSong.start(true);
     intro.classList.add('gone');
@@ -2711,7 +2792,10 @@
   function replay(ev){
     ev.stopPropagation();
     var now=performance.now();
-    if(now-replayGuard<600)return;
+    if(now-replayGuard<600){
+      if(window.__maishaSong)window.__maishaSong.nudge(); /* click unlock */
+      return;
+    }
     replayGuard=now;
     if(window.__maishaSong)window.__maishaSong.start(true);
     play(0,true);
@@ -2801,7 +2885,11 @@
   function toggleMute(ev){
     ev.stopPropagation();
     var now=performance.now();
-    if(now-muteGuard<400)return; /* pointerdown + click = one toggle */
+    if(now-muteGuard<400){
+      /* pointerdown + click = one toggle; the click still unlocks */
+      if(window.__maishaSong)window.__maishaSong.nudge();
+      return;
+    }
     muteGuard=now;
     muted=!muted;
     muteBtn.textContent=muted?'🔇 শব্দ':'🔊 শব্দ';
